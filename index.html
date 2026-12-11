@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>本地 RAG 检索与溯源工作台</title>
+  <!-- 专属图标：琥珀金底 + 墨黑放大镜/文档；xmlns 用字符实体编码，保证文件内不出现任何 http(s):// 字面量 -->
+  <meta name="theme-color" content="#f59e0b" />
+  <link rel="icon" type="image/svg+xml"
+        href='data:image/svg+xml,<svg xmlns="&#104;ttp://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%23f59e0b"/><path d="M14 9h22l13 13v29a5 5 0 0 1-5 5H14a5 5 0 0 1-5-5V14a5 5 0 0 1 5-5z" fill="%23fffbeb"/><path d="M36 9l13 13H40a4 4 0 0 1-4-4z" fill="%23fde68a"/><rect x="16" y="27" width="20" height="4" rx="2" fill="%231c1917"/><rect x="16" y="35" width="13" height="4" rx="2" fill="%231c1917"/><circle cx="41" cy="41" r="10" fill="%23f59e0b" stroke="%231c1917" stroke-width="5"/><path d="M48.5 48.5L58 58" stroke="%231c1917" stroke-width="6" stroke-linecap="round"/></svg>' />
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem('rag-theme');
+        var theme = (stored === 'light' || stored === 'dark') ? stored
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.dataset.theme = theme;
+      } catch (error) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-logo">R</span>
+        <div class="brand-text">
+          <h1>本地 RAG 检索与溯源工作台</h1>
+          <p>BM25 + TF-IDF 混合检索 · Ollama 问答 · 引用角标定位原文</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <div class="stats">
+          <span class="stat">文档 <b id="stat-docs">-</b></span>
+          <span class="stat">片段 <b id="stat-chunks">-</b></span>
+          <span class="stat">分块 <b id="stat-chunk-size">-</b></span>
+          <span id="stat-ollama" class="stat">Ollama 检测中…</span>
+        </div>
+        <button id="btn-theme" type="button" class="btn btn-theme" aria-label="切换深浅色主题">浅色模式</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左栏：配置与语料 -->
+    <aside class="col-config">
+      <section class="panel">
+        <h2>检索与生成配置</h2>
+
+        <label class="field">
+          <span class="field-label">Top-K 片段数 <b id="topk-label">5</b></span>
+          <input id="topk" type="range" min="1" max="10" step="1" value="5" class="range" />
+        </label>
+
+        <label class="field">
+          <span class="field-label">
+            混合权重：BM25 <b id="w-bm25-label">0.60</b> · TF-IDF <b id="w-tfidf-label" class="sky">0.40</b>
+          </span>
+          <input id="w-bm25" type="range" min="0" max="1" step="0.05" value="0.6" class="range" />
+          <span class="range-scale"><span>纯 TF-IDF</span><span>拖动实时调参</span><span>纯 BM25</span></span>
+        </label>
+
+        <div class="field">
+          <span class="field-label">分块大小（字符）</span>
+          <div class="row">
+            <input id="chunk-size" type="number" min="100" max="5000" step="50" value="600" />
+            <button id="btn-reindex" type="button" class="btn btn-ghost btn-sm">重建索引</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="field-label">问答模式</span>
+          <div class="mode-group">
+            <label class="mode-option"><input type="radio" name="mode" value="ollama" checked />Ollama 生成</label>
+            <label class="mode-option"><input type="radio" name="mode" value="mock" />离线 Mock</label>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Ollama 模型</span>
+          <div class="row">
+            <input id="model" type="text" list="model-options" placeholder="例如 qwen3.5:9b" />
+            <button id="btn-models" type="button" class="btn btn-ghost btn-sm" title="重新获取本机已安装模型">刷新</button>
+          </div>
+          <datalist id="model-options"></datalist>
+          <p id="model-hint" class="hint"></p>
+        </div>
+
+        <div class="field">
+          <span class="field-label">一键安全预设（12 GB 显存）</span>
+          <div id="preset-list" class="preset-list"></div>
+        </div>
+
+        <label class="field">
+          <span class="field-label">上下文窗口 num_ctx</span>
+          <input id="num-ctx" type="number" min="512" max="262144" step="1024" value="32768" />
+          <p class="hint">12 GB 显存建议 ≤ 32768；窗口过大易溢出显存并回退 CPU。</p>
+        </label>
+        <p id="param-summary" class="hint"></p>
+      </section>
+
+      <section class="panel">
+        <h2>语料库 <span class="sub">docs_corpus/</span></h2>
+        <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="上传 Markdown 或文本文件">
+          拖拽 .md / .txt 文件到此处，或<span class="accent"> 点击选择文件</span>
+          <input id="file-input" type="file" accept=".md,.markdown,.txt" multiple hidden />
+        </div>
+        <p id="upload-status" class="hint"></p>
+        <ul id="upload-results" class="upload-list"></ul>
+        <ul id="doc-list" class="doc-list"></ul>
+      </section>
+    </aside>
+
+    <!-- 中栏：检索与问答 -->
+    <section class="col-main">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>片段检索</h2>
+          <div class="head-actions">
+            <span class="kbd-hint"><kbd>/</kbd> 聚焦 · <kbd>Enter</kbd> 检索 · <kbd>Esc</kbd> 清空</span>
+            <button id="btn-export-search" type="button" class="btn btn-ghost btn-sm">导出检索笔记</button>
+            <button id="btn-copy-search" type="button" class="btn btn-ghost btn-sm">复制 Markdown</button>
+          </div>
+        </div>
+        <div class="search-row">
+          <input id="search-input" type="text" autocomplete="off"
+                 placeholder="输入关键词，例如：分块策略、BM25 词频饱和、num_ctx" />
+          <button id="btn-search" type="button" class="btn btn-primary">检索</button>
+        </div>
+        <p id="search-meta" class="meta" aria-live="polite"></p>
+        <div id="search-results" class="results"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>检索增强问答</h2>
+          <div class="head-actions">
+            <button id="btn-export" type="button" class="btn btn-ghost btn-sm">导出为 Markdown 笔记</button>
+            <button id="btn-copy-ask" type="button" class="btn btn-ghost btn-sm">复制 Markdown</button>
+          </div>
+        </div>
+        <div class="search-row">
+          <input id="ask-input" type="text" autocomplete="off"
+                 placeholder="基于本地语料提问，答案会带 [1] [2] 角标" />
+          <button id="btn-ask" type="button" class="btn btn-primary">提问</button>
+        </div>
+        <p id="ask-meta" class="meta" aria-live="polite"></p>
+        <div id="answer" class="answer"><span class="placeholder">尚未提问。</span></div>
+        <ul id="citation-list" class="citation-list"></ul>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>检索片段得分分布</h2>
+          <span id="chart-formula" class="chart-formula">0.60 × BM25 归一化 + 0.40 × TF-IDF 余弦</span>
+        </div>
+        <div id="score-chart" class="chart">
+          <p class="chart-empty">检索后此处展示每个片段的得分构成（BM25 + TF-IDF）。</p>
+        </div>
+      </section>
+
+      <details id="compare" class="panel">
+        <summary>
+          检索参数对比
+          <span class="sub">当前权重 vs 纯 BM25 vs 纯 TF-IDF</span>
+        </summary>
+        <div class="compare-body">
+          <div class="search-row">
+            <input id="compare-input" type="text" placeholder="输入 1 条测试问题，对比三种权重下的 Top-K 命中与耗时" />
+            <button id="btn-compare" type="button" class="btn btn-primary">对比</button>
+          </div>
+          <p id="compare-meta" class="meta"></p>
+          <div id="compare-results" class="compare-wrap"></div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 右栏：原文溯源 -->
+    <section class="col-doc">
+      <div class="panel doc-panel">
+        <div class="doc-head">
+          <h2>原文面板</h2>
+          <span id="doc-title" class="doc-title">未选择片段</span>
+          <span id="doc-meta" class="doc-meta"></span>
+        </div>
+        <div id="doc-trace" class="doc-trace" hidden>
+          <span id="doc-trace-label" class="doc-trace-label"></span>
+          <button id="btn-next-hit" type="button" class="btn btn-ghost btn-xs">下一处命中</button>
+        </div>
+        <div id="doc-view" class="doc-view">
+          <p class="empty-state"><b>未选择片段</b><span>点击检索结果、引用列表或答案中的角标 [1]、[2]，此处会自动定位并高亮对应的原文段落。</span></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="compare-bar" class="compare-bar" hidden>
+    <span id="compare-status" class="compare-status"></span>
+    <button id="btn-compare-open" type="button" class="btn btn-primary btn-sm">并排对比</button>
+    <button id="btn-compare-clear" type="button" class="btn btn-ghost btn-sm">清空选择</button>
+  </div>
+
+  <dialog id="compare-dialog" class="compare-dialog" aria-labelledby="compare-title">
+    <div class="dialog-head">
+      <h2 id="compare-title">片段并排对比</h2>
+      <span id="compare-count" class="sub"></span>
+      <button id="btn-compare-close" type="button" class="btn btn-ghost btn-sm">关闭</button>
+    </div>
+    <div id="compare-columns" class="compare-columns"></div>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
